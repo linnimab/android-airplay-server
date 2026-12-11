@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include <errno.h>
+#include <pthread.h>
 #include <android/log.h>
 #include "android_raop_callbacks.h"
 #include "audio_engine.h"
@@ -15,11 +16,39 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
+/* ---- auto-detach on thread exit ----------------------------------------
+ * RAOP 的回调都跑在它自己的 pthread 上。AttachCurrentThread 之后若不 detach，
+ * 线程退出时 ART 会以 "Native thread exited without calling
+ * DetachCurrentThread" 直接 abort（art/runtime/thread.cc），表现为随机
+ * SIGSEGV / 应用闪退。这里用 pthread_key 的 destructor 在线程退出时自动
+ * detach，这是 NDK 官方推荐写法。
+ */
+static volatile JavaVM *g_cached_jvm = NULL;
+static pthread_key_t g_thread_detach_key;
+static pthread_once_t g_thread_detach_once = PTHREAD_ONCE_INIT;
+
+static void _detach_current_thread(void *unused) {
+    (void)unused;
+    JavaVM *jvm = (JavaVM *)g_cached_jvm;
+    if (jvm != NULL) {
+        (*jvm)->DetachCurrentThread(jvm);
+    }
+}
+
+static void _create_detach_key(void) {
+    pthread_key_create(&g_thread_detach_key, _detach_current_thread);
+}
+
 static JNIEnv *_get_env(android_callback_ctx_t *ctx) {
     JNIEnv *env = NULL;
     int status = (*ctx->jvm)->GetEnv(ctx->jvm, (void **)&env, JNI_VERSION_1_6);
     if (status == JNI_EDETACHED) {
-        (*ctx->jvm)->AttachCurrentThread(ctx->jvm, &env, NULL);
+        if ((*ctx->jvm)->AttachCurrentThread(ctx->jvm, &env, NULL) == JNI_OK) {
+            g_cached_jvm = ctx->jvm;
+            pthread_once(&g_thread_detach_once, _create_detach_key);
+            /* 必须是非 NULL 值，destructor 才会在线程退出时被调用 */
+            pthread_setspecific(g_thread_detach_key, (void *)1);
+        }
     }
     /* Clear any pending exception from a previous callback on this thread,
        otherwise JNI calls like NewByteArray will fatally abort. */
